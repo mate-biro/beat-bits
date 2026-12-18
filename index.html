@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="hu">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Beat Bits</title>
+<meta name="claude:search" content="Beat Bits: beatbox vagy asztali kopogás felvétele mikrofonnal, ütések felismerése erősséggel, és visszajátszás szintetizált jazzes dobhangokkal. Idővonalon látszik a lábdob, pergő és lábcin sáv.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,400..800&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:dark;--bg:#111214;--panel:#1b1d21;--ink:#f2f0ea;--mute:#9a9da4;--acc:#e4002b;--k:#f2f0ea;--s:#e4002b;--h:#8fb3ff}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Archivo,system-ui,sans-serif;overflow-x:clip}
+main{max-width:720px;margin:0 auto;padding:20px 16px 48px}
+h1{font-stretch:112%;font-weight:800;font-size:clamp(32px,9vw,48px);line-height:1.05;margin:0 0 4px}
+p.sub{color:var(--mute);margin:0 0 20px}
+button{font:inherit;font-weight:700;min-height:48px;padding:0 18px;border-radius:10px;border:0;background:var(--panel);color:var(--ink);cursor:pointer}
+button:focus-visible{outline:3px solid var(--h);outline-offset:2px}
+button:disabled{opacity:.4}
+#rec{background:var(--acc);color:#fff;width:100%;min-height:72px;font-size:22px}
+#rec.on{background:#fff;color:var(--acc)}
+.row{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}
+.row button{flex:1 1 140px}
+#meter{height:8px;background:var(--panel);border-radius:4px;overflow:hidden;margin:12px 0}
+#meter i{display:block;height:100%;width:0;background:var(--acc)}
+canvas{width:100%;height:220px;display:block;background:var(--panel);border-radius:12px}
+#status{color:var(--mute);min-height:1.5em;margin:8px 0}
+details{background:var(--panel);border-radius:12px;padding:12px 16px;margin-top:16px}
+summary{font-weight:700;cursor:pointer;min-height:32px}
+label{display:block;margin:12px 0 4px;color:var(--mute);font-size:14px}
+input[type=range]{width:100%;accent-color:var(--acc)}
+table{width:100%;border-collapse:collapse;font-size:14px;font-variant-numeric:tabular-nums}
+td,th{text-align:left;padding:4px 6px;border-bottom:1px solid #2a2d33}
+.lg{display:flex;gap:16px;font-size:14px;color:var(--mute);margin-top:6px}
+.lg b{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:6px}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<main>
+<h1>Beat Bits</h1>
+<p class="sub">Beatboxolj vagy kopogj, és dob lesz belőle.</p>
+
+<button id="rec">● Felvétel</button>
+<div id="meter"><i></i></div>
+<div id="status">Nyomd meg a felvételt, és engedélyezd a mikrofont.</div>
+
+<canvas id="tl"></canvas>
+<div class="lg"><span><b style="background:var(--k)"></b>Lábdob</span><span><b style="background:var(--s)"></b>Pergő</span><span><b style="background:var(--h)"></b>Lábcin</span></div>
+
+<div class="row">
+<button id="play" disabled>▶ Dobbal</button>
+<button id="orig" disabled>▶ Eredeti</button>
+<button id="both" disabled>▶ Együtt</button>
+<button id="stop" disabled>■ Állj</button>
+</div>
+<div class="row">
+<button id="copy" disabled>JSON másolása</button>
+</div>
+
+<details>
+<summary>Beállítások</summary>
+<label for="sens">Érzékenység: <span id="sensV"></span> dB a zajszint fölött</label>
+<input type="range" id="sens" min="6" max="30" value="14">
+<label for="kc">Lábdob határ (spektrális súlypont): <span id="kcV"></span> Hz alatt</label>
+<input type="range" id="kc" min="200" max="2500" step="50" value="900">
+<label for="hc">Lábcin határ: <span id="hcV"></span> Hz fölött</label>
+<input type="range" id="hc" min="2000" max="10000" step="100" value="4500">
+<label for="dyn">Dinamikatartomány: <span id="dynV"></span> dB</label>
+<input type="range" id="dyn" min="10" max="40" value="24">
+<p style="color:var(--mute);font-size:14px">A csúszkák azonnal újraszámolják az utolsó felvételt.</p>
+</details>
+
+<details>
+<summary>Ütések listája</summary>
+<div style="overflow-x:auto"><table><thead><tr><th>Idő (s)</th><th>Dob</th><th>Erő</th><th>Súlypont (Hz)</th></tr></thead><tbody id="list"></tbody></table></div>
+</details>
+</main>
+
+<script>
+{
+const $=id=>document.getElementById(id);
+let ctx,stream,proc,src,chunks=[],recording=false,audio=null,events=[],hits=[],playing=[],playStart=0,playDur=0,raf=0;
+const KIT=['kick','snare','hat'],NAME={kick:'Lábdob',snare:'Pergő',hat:'Lábcin'},COL={kick:'#f2f0ea',snare:'#e4002b',hat:'#8fb3ff'};
+
+function ac(){if(!ctx)ctx=new (window.AudioContext||window.webkitAudioContext)();if(ctx.state==='suspended')ctx.resume();return ctx}
+
+/* ---------- felvétel ---------- */
+async function startRec(){
+  try{
+    ac();
+    stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
+  }catch(e){$('status').textContent='Nincs mikrofon-hozzáférés: '+e.message;return}
+  src=ctx.createMediaStreamSource(stream);
+  proc=ctx.createScriptProcessor(4096,1,1);
+  chunks=[];
+  proc.onaudioprocess=e=>{
+    const d=e.inputBuffer.getChannelData(0);chunks.push(new Float32Array(d));
+    let p=0;for(let i=0;i<d.length;i++){const a=Math.abs(d[i]);if(a>p)p=a}
+    $('meter').firstChild.style.width=Math.min(100,p*140)+'%';
+  };
+  src.connect(proc);proc.connect(ctx.destination);
+  recording=true;$('rec').classList.add('on');$('rec').textContent='■ Stop';
+  $('status').textContent='Felvétel… játszd a ritmust.';
+}
+function stopRec(){
+  recording=false;proc.disconnect();src.disconnect();stream.getTracks().forEach(t=>t.stop());
+  $('rec').classList.remove('on');$('rec').textContent='● Felvétel';$('meter').firstChild.style.width='0';
+  const n=chunks.reduce((a,c)=>a+c.length,0);audio=new Float32Array(n);let o=0;for(const c of chunks){audio.set(c,o);o+=c.length}
+  detect();
+}
+$('rec').onclick=()=>recording?stopRec():startRec();
+
+/* ---------- FFT ---------- */
+function fft(re,im){const n=re.length;for(let i=1,j=0;i<n;i++){let b=n>>1;for(;j&b;b>>=1)j^=b;j^=b;if(i<j){[re[i],re[j]]=[re[j],re[i]];[im[i],im[j]]=[im[j],im[i]]}}
+  for(let len=2;len<=n;len<<=1){const a=-2*Math.PI/len,wr=Math.cos(a),wi=Math.sin(a);for(let i=0;i<n;i+=len){let cr=1,ci=0;for(let j=0;j<len/2;j++){const ur=re[i+j],ui=im[i+j],k=i+j+len/2,vr=re[k]*cr-im[k]*ci,vi=re[k]*ci+im[k]*cr;re[i+j]=ur+vr;im[i+j]=ui+vi;re[k]=ur-vr;im[k]=ui-vi;const t=cr*wr-ci*wi;ci=cr*wi+ci*wr;cr=t}}}}
+function centroid(start){
+  const N=2048,sr=ctx.sampleRate,re=new Float32Array(N),im=new Float32Array(N);
+  for(let i=0;i<N;i++){const s=audio[start+i]||0;re[i]=s*(0.5-0.5*Math.cos(2*Math.PI*i/N))}
+  fft(re,im);let num=0,den=0;
+  for(let k=1;k<N/2;k++){const m=Math.hypot(re[k],im[k]);num+=m*k*sr/N;den+=m}
+  return den?num/den:0;
+}
+
+/* ---------- ütéskeresés ---------- */
+const db=x=>20*Math.log10(x+1e-9);
+function detect(){
+  if(!audio)return;
+  const sr=ctx.sampleRate,hop=256,nf=Math.floor(audio.length/hop),env=new Float32Array(nf);
+  for(let f=0;f<nf;f++){let s=0;for(let i=0;i<hop;i++){const x=audio[f*hop+i];s+=x*x}env[f]=db(Math.sqrt(s/hop))}
+  const sorted=[...env].sort((a,b)=>a-b),floor=sorted[Math.floor(nf*0.2)]||-90;
+  const sens=+$('sens').value,back=Math.round(0.02*sr/hop),refr=Math.round(0.07*sr/hop),pk=Math.round(0.03*sr/hop);
+  hits=[];let last=-1e9;
+  for(let f=back;f<nf;f++){
+    if(f-last<refr)continue;
+    let mn=Infinity;for(let j=f-back;j<f;j++)mn=Math.min(mn,env[j]);
+    if(env[f]>floor+sens&&env[f]-mn>6){
+      let p=0;const s0=f*hop;for(let i=s0;i<Math.min(audio.length,s0+pk*hop);i++)p=Math.max(p,Math.abs(audio[i]));
+      hits.push({t:s0/sr,peak:db(p),c:centroid(Math.max(0,s0-128))});last=f;
+    }
+  }
+  classify();
+  $('status').textContent=hits.length?`${hits.length} ütés, ${(audio.length/sr).toFixed(1)} mp.`:'Nem találtam ütést. Próbáld hangosabban, vagy növeld az érzékenységet.';
+  ['play','orig','both','stop','copy'].forEach(b=>$(b).disabled=!hits.length&&b!=='orig');
+}
+function classify(){
+  const kc=+$('kc').value,hc=+$('hc').value,rng=+$('dyn').value,mx=Math.max(...hits.map(h=>h.peak),-60);
+  events=hits.map(h=>({t:+h.t.toFixed(4),drum:h.c<kc?'kick':h.c>hc?'hat':'snare',vel:+Math.min(1,Math.max(0.08,(h.peak-(mx-rng))/rng)).toFixed(2),c:Math.round(h.c)}));
+  $('list').innerHTML=events.map(e=>`<tr><td>${e.t.toFixed(3)}</td><td>${NAME[e.drum]}</td><td>${Math.round(e.vel*100)}%</td><td>${e.c}</td></tr>`).join('');
+  draw(-1);
+}
+for(const id of['sens','kc','hc','dyn']){const el=$(id);const upd=()=>{$(id+'V').textContent=el.value};upd();el.oninput=()=>{upd();if(audio)id==='sens'?detect():classify()}}
+
+/* ---------- idővonal ---------- */
+const cv=$('tl');
+function draw(ph){
+  const w=cv.clientWidth,h=cv.clientHeight,r=devicePixelRatio||1;cv.width=w*r;cv.height=h*r;
+  const g=cv.getContext('2d');g.scale(r,r);g.clearRect(0,0,w,h);
+  if(!audio){g.fillStyle='#9a9da4';g.font='14px Archivo,sans-serif';g.fillText('Itt jelennek meg az ütések.',16,h/2);return}
+  const dur=audio.length/ctx.sampleRate,lane=h/3,px=t=>8+(w-16)*t/dur;
+  // hullámforma
+  g.fillStyle='#2a2d33';const step=Math.max(1,Math.floor(audio.length/w));
+  for(let x=0;x<w;x++){let p=0;for(let i=x*step;i<(x+1)*step&&i<audio.length;i++)p=Math.max(p,Math.abs(audio[i]));g.fillRect(x,h/2-p*h/2,1,p*h)}
+  KIT.forEach((k,i)=>{g.strokeStyle='#2a2d33';g.beginPath();g.moveTo(0,lane*(i+.5));g.lineTo(w,lane*(i+.5));g.stroke()});
+  for(const e of events){const y=lane*(2-KIT.indexOf(e.drum)+.5);g.globalAlpha=.35+.65*e.vel;g.fillStyle=COL[e.drum];g.beginPath();g.arc(px(e.t),y,4+10*e.vel,0,7);g.fill()}
+  g.globalAlpha=1;
+  if(ph>=0){g.fillStyle='#fff';g.fillRect(px(ph),0,2,h)}
+}
+new ResizeObserver(()=>draw(-1)).observe(cv);
+
+/* ---------- szintetizált jazz dob ---------- */
+let noise;
+function nb(){if(noise)return noise;const n=ctx.sampleRate,b=ctx.createBuffer(1,n,n),d=b.getChannelData(0);for(let i=0;i<n;i++)d[i]=Math.random()*2-1;return noise=b}
+function env(gn,t,peak,dec){gn.gain.setValueAtTime(0.0001,t);gn.gain.exponentialRampToValueAtTime(peak,t+0.003);gn.gain.exponentialRampToValueAtTime(0.0001,t+dec)}
+function out(node,list){node.connect(ctx.destination);list.push(node);return node}
+function kick(t,v,L){
+  const o=ctx.createOscillator(),g=ctx.createGain();o.frequency.setValueAtTime(110,t);o.frequency.exponentialRampToValueAtTime(52,t+0.12);
+  env(g,t,0.9*v,0.45);o.connect(g);out(g,L);o.start(t);o.stop(t+0.5);L.push(o);
+  const n=ctx.createBufferSource(),f=ctx.createBiquadFilter(),ng=ctx.createGain();n.buffer=nb();f.type='lowpass';f.frequency.value=2500;env(ng,t,0.25*v,0.02);
+  n.connect(f);f.connect(ng);out(ng,L);n.start(t);n.stop(t+0.05);L.push(n);
+}
+function snare(t,v,L){
+  const n=ctx.createBufferSource(),hp=ctx.createBiquadFilter(),lp=ctx.createBiquadFilter(),g=ctx.createGain();n.buffer=nb();
+  hp.type='highpass';hp.frequency.value=900;lp.type='lowpass';lp.frequency.value=3000+7000*v;env(g,t,0.6*v,0.14+0.1*v);
+  n.connect(hp);hp.connect(lp);lp.connect(g);out(g,L);n.start(t);n.stop(t+0.3);L.push(n);
+  const o=ctx.createOscillator(),og=ctx.createGain();o.type='triangle';o.frequency.setValueAtTime(200,t);o.frequency.exponentialRampToValueAtTime(170,t+0.08);
+  env(og,t,0.45*v,0.1);o.connect(og);out(og,L);o.start(t);o.stop(t+0.15);L.push(o);
+}
+function hat(t,v,L){
+  const g=ctx.createGain(),hp=ctx.createBiquadFilter(),bp=ctx.createBiquadFilter();hp.type='highpass';hp.frequency.value=7000;bp.type='bandpass';bp.frequency.value=10000;bp.Q.value=.8;
+  env(g,t,0.35*v,0.05+0.04*v);hp.connect(bp);bp.connect(g);out(g,L);
+  for(const r of[2,3,4.16,5.43,6.79,8.21]){const o=ctx.createOscillator();o.type='square';o.frequency.value=40*r;o.connect(hp);o.start(t);o.stop(t+0.15);L.push(o)}
+  const n=ctx.createBufferSource(),ng=ctx.createGain();n.buffer=nb();ng.gain.value=.5;n.connect(ng);ng.connect(hp);n.start(t);n.stop(t+0.15);L.push(n);
+}
+const SYN={kick,snare,hat};
+
+/* ---------- lejátszás ---------- */
+function stopAll(){for(const n of playing){try{n.stop?n.stop():n.disconnect()}catch(e){}}playing=[];cancelAnimationFrame(raf);draw(-1)}
+function play(drums,orig){
+  ac();stopAll();const t0=ctx.currentTime+0.08;
+  if(drums)for(const e of events)SYN[e.drum](t0+e.t,e.vel,playing);
+  if(orig){const b=ctx.createBuffer(1,audio.length,ctx.sampleRate);b.getChannelData(0).set(audio);const s=ctx.createBufferSource(),g=ctx.createGain();g.gain.value=drums?.5:1;s.buffer=b;s.connect(g);g.connect(ctx.destination);s.start(t0);playing.push(s)}
+  playStart=t0;playDur=audio.length/ctx.sampleRate;
+  const tick=()=>{const p=ctx.currentTime-playStart;if(p>playDur){draw(-1);return}draw(Math.max(0,p));raf=requestAnimationFrame(tick)};tick();
+}
+$('play').onclick=()=>play(true,false);
+$('orig').onclick=()=>play(false,true);
+$('both').onclick=()=>play(true,true);
+$('stop').onclick=stopAll;
+$('copy').onclick=async()=>{const j=JSON.stringify(events.map(({t,drum,vel})=>({t,drum,vel})),null,1);try{await navigator.clipboard.writeText(j);$('status').textContent='JSON a vágólapon.'}catch(e){$('status').textContent='Másolás nem sikerült.'}};
+draw(-1);
+}
+</script>
+</body>
+</html>
