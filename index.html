@@ -63,9 +63,9 @@ td,th{text-align:left;padding:4px 6px;border-bottom:1px solid #2a2d33}
 <label for="sens">Érzékenység: <span id="sensV"></span> dB a zajszint fölött</label>
 <input type="range" id="sens" min="6" max="30" value="14">
 <label for="kc">Lábdob határ (spektrális súlypont): <span id="kcV"></span> Hz alatt</label>
-<input type="range" id="kc" min="200" max="2500" step="50" value="900">
+<input type="range" id="kc" min="150" max="2000" step="25" value="700">
 <label for="hc">Lábcin határ: <span id="hcV"></span> Hz fölött</label>
-<input type="range" id="hc" min="2000" max="10000" step="100" value="4500">
+<input type="range" id="hc" min="2000" max="10000" step="100" value="5000">
 <label for="dyn">Dinamikatartomány: <span id="dynV"></span> dB</label>
 <input type="range" id="dyn" min="10" max="40" value="24">
 <p style="color:var(--mute);font-size:14px">A csúszkák azonnal újraszámolják az utolsó felvételt.</p>
@@ -77,6 +77,135 @@ td,th{text-align:left;padding:4px 6px;border-bottom:1px solid #2a2d33}
 </details>
 </main>
 
+<script>
+/* Beat Bits mag: ütéskeresés és dobszintézis, böngésző nélkül is futtatható (tesztelhető Node-ban). */
+const BB = (() => {
+  const db = x => 20 * Math.log10(x + 1e-9);
+
+  /* Egypólusú felüláteresztő: szél, kezelési zörej, DC eltávolítása */
+  function highpass(x, sr, fc) {
+    const rc = 1 / (2 * Math.PI * fc), a = rc / (rc + 1 / sr), y = new Float32Array(x.length);
+    let py = 0, px = 0;
+    for (let i = 0; i < x.length; i++) { py = a * (py + x[i] - px); px = x[i]; y[i] = py; }
+    return y;
+  }
+  function lowpassInPlace(x, sr, fc) {
+    const a = 1 - Math.exp(-2 * Math.PI * fc / sr); let y = 0;
+    for (let i = 0; i < x.length; i++) { y += a * (x[i] - y); x[i] = y; }
+    return x;
+  }
+
+  function fft(re, im) {
+    const n = re.length;
+    for (let i = 1, j = 0; i < n; i++) { let b = n >> 1; for (; j & b; b >>= 1) j ^= b; j ^= b;
+      if (i < j) { let t = re[i]; re[i] = re[j]; re[j] = t; t = im[i]; im[i] = im[j]; im[j] = t; } }
+    for (let len = 2; len <= n; len <<= 1) {
+      const a = -2 * Math.PI / len, wr = Math.cos(a), wi = Math.sin(a);
+      for (let i = 0; i < n; i += len) { let cr = 1, ci = 0;
+        for (let j = 0; j < len / 2; j++) { const k = i + j + len / 2, vr = re[k] * cr - im[k] * ci, vi = re[k] * ci + im[k] * cr;
+          re[k] = re[i + j] - vr; im[k] = im[i + j] - vi; re[i + j] += vr; im[i + j] += vi;
+          const t = cr * wr - ci * wi; ci = cr * wi + ci * wr; cr = t; } } }
+  }
+  function centroid(x, start, sr) {
+    const N = 2048, re = new Float32Array(N), im = new Float32Array(N);
+    for (let i = 0; i < N; i++) re[i] = (x[start + i] || 0) * (0.5 - 0.5 * Math.cos(2 * Math.PI * i / N));
+    // teljesítménnyel súlyozott, logaritmikus frekvencián vett súlypont: a domináns sáv dönt, nem a sziszegés
+    fft(re, im); let num = 0, den = 0;
+    for (let k = 2; k < N / 2; k++) { const p = re[k] * re[k] + im[k] * im[k]; num += p * Math.log2(k * sr / N); den += p; }
+    return den ? 2 ** (num / den) : 0;
+  }
+
+  /*
+   * Ütéskeresés hiszterézissel: egy hang csak egyszer triggerel, amíg a burkoló
+   * nem esett vissza a csúcsa alá legalább `release` dB-lel.
+   */
+  function detect(raw, sr, o = {}) {
+    const sens = o.sens ?? 14, rel = o.release ?? 12, minGap = o.minGap ?? 0.09,
+          trim = o.trim ?? 0.2, keep = o.keep ?? 28;
+    // x: erősséghez és hangszínhez (100 Hz fölött); d: csak a triggereléshez, 400 Hz fölött,
+    // mert a szél és a kezelési zörej szinte csak mélyben szól, a száj- és kopogáshangok viszont szélessávúak
+    const x = highpass(raw, sr, 100), d = highpass(highpass(raw, sr, 400), sr, 400);
+    const hop = 256, nf = Math.floor(x.length / hop), env = new Float32Array(nf);
+    for (let f = 0; f < nf; f++) { let s = 0; for (let i = 0; i < hop; i++) { const v = d[f * hop + i]; s += v * v; } env[f] = db(Math.sqrt(s / hop)); }
+    // 3 frame-es simítás, hogy a beszédszerű érdesség ne triggereljen
+    const sm = env.map((v, f) => (env[Math.max(0, f - 1)] + v + env[Math.min(nf - 1, f + 1)]) / 3);
+    const sorted = Array.from(sm).sort((a, b) => a - b), floor = sorted[Math.floor(nf * 0.2)] ?? -90;
+    const fs = sr / hop, back = Math.round(0.02 * fs), gap = Math.round(minGap * fs),
+          f0 = Math.round(trim * fs), f1 = nf - Math.round(trim * fs);
+    const on = floor + sens;
+    const hits = []; let armed = true, cur = null, last = -1e9;
+    for (let f = Math.max(back, f0); f < f1; f++) {
+      if (armed) {
+        if (f - last < gap || sm[f] < on) continue;
+        let mn = Infinity; for (let j = f - back; j < f; j++) mn = Math.min(mn, sm[j]);
+        if (sm[f] - mn < 6) continue;
+        cur = { f, peakDb: sm[f] }; armed = false; last = f;
+      } else {
+        cur.peakDb = Math.max(cur.peakDb, sm[f]);
+        if (sm[f] < Math.max(on - 3, cur.peakDb - rel)) { armed = true; finish(cur); cur = null; }
+      }
+    }
+    if (cur) finish(cur);
+    function finish(h) {
+      const s0 = h.f * hop, n = Math.round(0.04 * sr); let p = 0;
+      for (let i = s0; i < Math.min(x.length, s0 + n); i++) p = Math.max(p, Math.abs(x[i]));
+      hits.push({ t: s0 / sr, peak: db(p), c: centroid(x, Math.max(0, s0 - 128), sr) });
+    }
+    const mx = Math.max(-200, ...hits.map(h => h.peak));
+    return { hits: hits.filter(h => h.peak > mx - keep), floor };
+  }
+
+  function classify(hits, o = {}) {
+    const kc = o.kc ?? 700, hc = o.hc ?? 5000, rng = o.dyn ?? 24, mx = Math.max(-200, ...hits.map(h => h.peak));
+    return hits.map(h => ({ t: +h.t.toFixed(4), drum: h.c < kc ? 'kick' : h.c > hc ? 'hat' : 'snare',
+      vel: +Math.min(1, Math.max(0.08, (h.peak - (mx - rng)) / rng)).toFixed(2), c: Math.round(h.c) }));
+  }
+
+  /* ---- Dobszintézis közvetlenül mintákba: telefonhangszórón is hallható legyen ---- */
+  const rnd = () => Math.random() * 2 - 1;
+  function kick(sr, v) {
+    const n = Math.round(0.6 * sr), y = new Float32Array(n), click = new Float32Array(n);
+    let ph = 0;
+    for (let i = 0; i < n; i++) { const t = i / sr;
+      const f = 58 + 110 * Math.exp(-t / 0.035);
+      ph += 2 * Math.PI * f / sr;
+      // telítés: felharmonikusok, hogy a kis hangszóró is megszólaltassa
+      y[i] = Math.tanh(2.2 * Math.sin(ph)) * Math.exp(-t / 0.22);
+      click[i] = rnd() * Math.exp(-t / 0.006); }
+    lowpassInPlace(click, sr, 2500 + 2500 * v);
+    for (let i = 0; i < n; i++) y[i] = 0.8 * y[i] + 0.5 * click[i];
+    return y;
+  }
+  function snare(sr, v) {
+    const n = Math.round(0.45 * sr), y = new Float32Array(n), nz = new Float32Array(n);
+    const dec = 0.10 + 0.08 * v;
+    for (let i = 0; i < n; i++) nz[i] = rnd();
+    const hp = highpass(nz, sr, 1200); lowpassInPlace(hp, sr, 3500 + 6500 * v);
+    for (let i = 0; i < n; i++) { const t = i / sr;
+      const body = 0.55 * Math.sin(2 * Math.PI * 185 * t) * Math.exp(-t / 0.045) + 0.3 * Math.sin(2 * Math.PI * 330 * t) * Math.exp(-t / 0.03);
+      y[i] = body + 1.4 * hp[i] * Math.exp(-t / dec); }
+    return y;
+  }
+  function hat(sr, v) {
+    const n = Math.round(0.25 * sr), nz = new Float32Array(n);
+    for (let i = 0; i < n; i++) nz[i] = rnd();
+    const a = highpass(highpass(nz, sr, 6000), sr, 6000);
+    lowpassInPlace(a, sr, 10000);
+    const dec = 0.035 + 0.03 * v;
+    for (let i = 0; i < n; i++) a[i] *= 1.6 * Math.exp(-i / sr / dec);
+    return a;
+  }
+  function render(drum, sr, v) {
+    const y = { kick, snare, hat }[drum](sr, v);
+    let p = 0; for (const s of y) p = Math.max(p, Math.abs(s));
+    const g = (0.15 + 0.85 * v ** 1.4) * 0.9 / (p || 1);
+    for (let i = 0; i < y.length; i++) y[i] *= g;
+    return y;
+  }
+
+  return { detect, classify, render, centroid, db };
+})();
+</script>
 <script>
 {
 const $=id=>document.getElementById(id);
@@ -111,41 +240,17 @@ function stopRec(){
 }
 $('rec').onclick=()=>recording?stopRec():startRec();
 
-/* ---------- FFT ---------- */
-function fft(re,im){const n=re.length;for(let i=1,j=0;i<n;i++){let b=n>>1;for(;j&b;b>>=1)j^=b;j^=b;if(i<j){[re[i],re[j]]=[re[j],re[i]];[im[i],im[j]]=[im[j],im[i]]}}
-  for(let len=2;len<=n;len<<=1){const a=-2*Math.PI/len,wr=Math.cos(a),wi=Math.sin(a);for(let i=0;i<n;i+=len){let cr=1,ci=0;for(let j=0;j<len/2;j++){const ur=re[i+j],ui=im[i+j],k=i+j+len/2,vr=re[k]*cr-im[k]*ci,vi=re[k]*ci+im[k]*cr;re[i+j]=ur+vr;im[i+j]=ui+vi;re[k]=ur-vr;im[k]=ui-vi;const t=cr*wr-ci*wi;ci=cr*wi+ci*wr;cr=t}}}}
-function centroid(start){
-  const N=2048,sr=ctx.sampleRate,re=new Float32Array(N),im=new Float32Array(N);
-  for(let i=0;i<N;i++){const s=audio[start+i]||0;re[i]=s*(0.5-0.5*Math.cos(2*Math.PI*i/N))}
-  fft(re,im);let num=0,den=0;
-  for(let k=1;k<N/2;k++){const m=Math.hypot(re[k],im[k]);num+=m*k*sr/N;den+=m}
-  return den?num/den:0;
-}
-
-/* ---------- ütéskeresés ---------- */
-const db=x=>20*Math.log10(x+1e-9);
+/* ---------- ütéskeresés (core.js) ---------- */
 function detect(){
   if(!audio)return;
-  const sr=ctx.sampleRate,hop=256,nf=Math.floor(audio.length/hop),env=new Float32Array(nf);
-  for(let f=0;f<nf;f++){let s=0;for(let i=0;i<hop;i++){const x=audio[f*hop+i];s+=x*x}env[f]=db(Math.sqrt(s/hop))}
-  const sorted=[...env].sort((a,b)=>a-b),floor=sorted[Math.floor(nf*0.2)]||-90;
-  const sens=+$('sens').value,back=Math.round(0.02*sr/hop),refr=Math.round(0.07*sr/hop),pk=Math.round(0.03*sr/hop);
-  hits=[];let last=-1e9;
-  for(let f=back;f<nf;f++){
-    if(f-last<refr)continue;
-    let mn=Infinity;for(let j=f-back;j<f;j++)mn=Math.min(mn,env[j]);
-    if(env[f]>floor+sens&&env[f]-mn>6){
-      let p=0;const s0=f*hop;for(let i=s0;i<Math.min(audio.length,s0+pk*hop);i++)p=Math.max(p,Math.abs(audio[i]));
-      hits.push({t:s0/sr,peak:db(p),c:centroid(Math.max(0,s0-128))});last=f;
-    }
-  }
+  const sr=ctx.sampleRate;
+  hits=BB.detect(audio,sr,{sens:+$('sens').value}).hits;
   classify();
   $('status').textContent=hits.length?`${hits.length} ütés, ${(audio.length/sr).toFixed(1)} mp.`:'Nem találtam ütést. Próbáld hangosabban, vagy növeld az érzékenységet.';
-  ['play','orig','both','stop','copy'].forEach(b=>$(b).disabled=!hits.length&&b!=='orig');
+  ['play','both','stop','copy'].forEach(b=>$(b).disabled=!hits.length);$('orig').disabled=false;
 }
 function classify(){
-  const kc=+$('kc').value,hc=+$('hc').value,rng=+$('dyn').value,mx=Math.max(...hits.map(h=>h.peak),-60);
-  events=hits.map(h=>({t:+h.t.toFixed(4),drum:h.c<kc?'kick':h.c>hc?'hat':'snare',vel:+Math.min(1,Math.max(0.08,(h.peak-(mx-rng))/rng)).toFixed(2),c:Math.round(h.c)}));
+  events=BB.classify(hits,{kc:+$('kc').value,hc:+$('hc').value,dyn:+$('dyn').value});
   $('list').innerHTML=events.map(e=>`<tr><td>${e.t.toFixed(3)}</td><td>${NAME[e.drum]}</td><td>${Math.round(e.vel*100)}%</td><td>${e.c}</td></tr>`).join('');
   draw(-1);
 }
@@ -168,37 +273,18 @@ function draw(ph){
 }
 new ResizeObserver(()=>draw(-1)).observe(cv);
 
-/* ---------- szintetizált jazz dob ---------- */
-let noise;
-function nb(){if(noise)return noise;const n=ctx.sampleRate,b=ctx.createBuffer(1,n,n),d=b.getChannelData(0);for(let i=0;i<n;i++)d[i]=Math.random()*2-1;return noise=b}
-function env(gn,t,peak,dec){gn.gain.setValueAtTime(0.0001,t);gn.gain.exponentialRampToValueAtTime(peak,t+0.003);gn.gain.exponentialRampToValueAtTime(0.0001,t+dec)}
-function out(node,list){node.connect(ctx.destination);list.push(node);return node}
-function kick(t,v,L){
-  const o=ctx.createOscillator(),g=ctx.createGain();o.frequency.setValueAtTime(110,t);o.frequency.exponentialRampToValueAtTime(52,t+0.12);
-  env(g,t,0.9*v,0.45);o.connect(g);out(g,L);o.start(t);o.stop(t+0.5);L.push(o);
-  const n=ctx.createBufferSource(),f=ctx.createBiquadFilter(),ng=ctx.createGain();n.buffer=nb();f.type='lowpass';f.frequency.value=2500;env(ng,t,0.25*v,0.02);
-  n.connect(f);f.connect(ng);out(ng,L);n.start(t);n.stop(t+0.05);L.push(n);
-}
-function snare(t,v,L){
-  const n=ctx.createBufferSource(),hp=ctx.createBiquadFilter(),lp=ctx.createBiquadFilter(),g=ctx.createGain();n.buffer=nb();
-  hp.type='highpass';hp.frequency.value=900;lp.type='lowpass';lp.frequency.value=3000+7000*v;env(g,t,0.6*v,0.14+0.1*v);
-  n.connect(hp);hp.connect(lp);lp.connect(g);out(g,L);n.start(t);n.stop(t+0.3);L.push(n);
-  const o=ctx.createOscillator(),og=ctx.createGain();o.type='triangle';o.frequency.setValueAtTime(200,t);o.frequency.exponentialRampToValueAtTime(170,t+0.08);
-  env(og,t,0.45*v,0.1);o.connect(og);out(og,L);o.start(t);o.stop(t+0.15);L.push(o);
-}
-function hat(t,v,L){
-  const g=ctx.createGain(),hp=ctx.createBiquadFilter(),bp=ctx.createBiquadFilter();hp.type='highpass';hp.frequency.value=7000;bp.type='bandpass';bp.frequency.value=10000;bp.Q.value=.8;
-  env(g,t,0.35*v,0.05+0.04*v);hp.connect(bp);bp.connect(g);out(g,L);
-  for(const r of[2,3,4.16,5.43,6.79,8.21]){const o=ctx.createOscillator();o.type='square';o.frequency.value=40*r;o.connect(hp);o.start(t);o.stop(t+0.15);L.push(o)}
-  const n=ctx.createBufferSource(),ng=ctx.createGain();n.buffer=nb();ng.gain.value=.5;n.connect(ng);ng.connect(hp);n.start(t);n.stop(t+0.15);L.push(n);
-}
-const SYN={kick,snare,hat};
+/* ---------- dobhangok: core.js rendereli mintákba ---------- */
+let master;
+function bus(){if(master)return master;const c=ctx.createDynamicsCompressor();c.threshold.value=-14;c.ratio.value=4;c.attack.value=0.002;c.release.value=0.15;
+  const g=ctx.createGain();g.gain.value=1.4;c.connect(g);g.connect(ctx.destination);return master=c}
+function hit(drum,t,v,L){const y=BB.render(drum,ctx.sampleRate,v),b=ctx.createBuffer(1,y.length,ctx.sampleRate);b.getChannelData(0).set(y);
+  const s=ctx.createBufferSource();s.buffer=b;s.connect(bus());s.start(t);L.push(s)}
 
 /* ---------- lejátszás ---------- */
 function stopAll(){for(const n of playing){try{n.stop?n.stop():n.disconnect()}catch(e){}}playing=[];cancelAnimationFrame(raf);draw(-1)}
 function play(drums,orig){
   ac();stopAll();const t0=ctx.currentTime+0.08;
-  if(drums)for(const e of events)SYN[e.drum](t0+e.t,e.vel,playing);
+  if(drums)for(const e of events)hit(e.drum,t0+e.t,e.vel,playing);
   if(orig){const b=ctx.createBuffer(1,audio.length,ctx.sampleRate);b.getChannelData(0).set(audio);const s=ctx.createBufferSource(),g=ctx.createGain();g.gain.value=drums?.5:1;s.buffer=b;s.connect(g);g.connect(ctx.destination);s.start(t0);playing.push(s)}
   playStart=t0;playDur=audio.length/ctx.sampleRate;
   const tick=()=>{const p=ctx.currentTime-playStart;if(p>playDur){draw(-1);return}draw(Math.max(0,p));raf=requestAnimationFrame(tick)};tick();
@@ -208,6 +294,7 @@ $('orig').onclick=()=>play(false,true);
 $('both').onclick=()=>play(true,true);
 $('stop').onclick=stopAll;
 $('copy').onclick=async()=>{const j=JSON.stringify(events.map(({t,drum,vel})=>({t,drum,vel})),null,1);try{await navigator.clipboard.writeText(j);$('status').textContent='JSON a vágólapon.'}catch(e){$('status').textContent='Másolás nem sikerült.'}};
+window.bbLoad=x=>{ac();audio=x;detect();return events}; // tesztelés / fájl betöltés
 draw(-1);
 }
 </script>
