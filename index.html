@@ -31,6 +31,11 @@ label{display:block;margin:12px 0 4px;color:var(--mute);font-size:14px}
 input[type=range]{width:100%;accent-color:var(--acc)}
 table{width:100%;border-collapse:collapse;font-size:14px;font-variant-numeric:tabular-nums}
 td,th{text-align:left;padding:4px 6px;border-bottom:1px solid #2a2d33}
+.kit{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px;align-items:center;padding:12px 0;border-bottom:1px solid #2a2d33}
+.kit b{grid-column:1/-1}.kit .sn{color:var(--mute);font-size:14px;overflow-wrap:anywhere;grid-column:1/-1}
+.kit .up{grid-column:1/-1;position:relative;margin:0;display:flex;align-items:center;justify-content:center;min-height:48px;border-radius:10px;background:#2a2d33;color:var(--ink);font-weight:700;cursor:pointer}
+.kit .up:focus-within{outline:3px solid var(--h)}.kit .up input{position:absolute;opacity:0;width:1px;height:1px}
+.kit button{background:#2a2d33}
 .lg{display:flex;gap:16px;font-size:14px;color:var(--mute);margin-top:6px}
 .lg b{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:6px}
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
@@ -57,6 +62,12 @@ td,th{text-align:left;padding:4px 6px;border-bottom:1px solid #2a2d33}
 <div class="row">
 <button id="copy" disabled>JSON másolása</button>
 </div>
+
+<details>
+<summary>Saját hangok</summary>
+<p style="color:var(--mute);font-size:14px;margin:4px 0 0">Tölts fel egy-egy dobütést (WAV, MP3, OGG) a dobokhoz. A telefon megjegyzi őket.</p>
+<div id="kitlist"></div>
+</details>
 
 <details>
 <summary>Beállítások</summary>
@@ -277,8 +288,55 @@ new ResizeObserver(()=>draw(-1)).observe(cv);
 let master;
 function bus(){if(master)return master;const c=ctx.createDynamicsCompressor();c.threshold.value=-14;c.ratio.value=4;c.attack.value=0.002;c.release.value=0.15;
   const g=ctx.createGain();g.gain.value=1.4;c.connect(g);g.connect(ctx.destination);return master=c}
-function hit(drum,t,v,L){const y=BB.render(drum,ctx.sampleRate,v),b=ctx.createBuffer(1,y.length,ctx.sampleRate);b.getChannelData(0).set(y);
+function hit(drum,t,v,L){
+  const smp=samples[drum];
+  if(smp){ // saját minta: erősség = hangerő + hangszín (halkabb ütés tompább)
+    const s=ctx.createBufferSource(),f=ctx.createBiquadFilter(),g=ctx.createGain();
+    s.buffer=smp.buf;f.type='lowpass';f.frequency.value=1500+18500*v**1.5;g.gain.value=smp.norm*(0.12+0.88*v**1.4);
+    s.connect(f);f.connect(g);g.connect(bus());s.start(t,smp.start);L.push(s);return;
+  }
+  const y=BB.render(drum,ctx.sampleRate,v),b=ctx.createBuffer(1,y.length,ctx.sampleRate);b.getChannelData(0).set(y);
   const s=ctx.createBufferSource();s.buffer=b;s.connect(bus());s.start(t);L.push(s)}
+
+/* ---------- saját hangok: dobonként feltölthető minta, a böngészőben megjegyezve ---------- */
+const samples={};
+const idb=()=>new Promise((res,rej)=>{const r=indexedDB.open('beatbits',1);r.onupgradeneeded=()=>r.result.createObjectStore('samples');r.onsuccess=()=>res(r.result);r.onerror=()=>rej(r.error)});
+async function idbDo(mode,fn){const d=await idb();return new Promise((res,rej)=>{const tx=d.transaction('samples',mode),q=fn(tx.objectStore('samples'));tx.oncomplete=()=>res(q&&q.result);tx.onerror=()=>rej(tx.error)})}
+async function loadSample(drum,name,bytes){
+  const buf=await ac().decodeAudioData(bytes.slice(0));
+  let p=0;for(let c=0;c<buf.numberOfChannels;c++){const d=buf.getChannelData(c);for(let i=0;i<d.length;i++)p=Math.max(p,Math.abs(d[i]))}
+  // eleji csend levágása, hogy az ütés pontosan időben szóljon
+  const d=buf.getChannelData(0),thr=p*0.03;let i0=0;while(i0<d.length&&Math.abs(d[i0])<thr)i0++;
+  samples[drum]={buf,name,norm:p?0.9/p:1,start:Math.max(0,i0-32)/buf.sampleRate};
+}
+function showSample(drum){
+  const s=samples[drum];
+  $('sn-'+drum).textContent=s?s.name:'szintetizált';
+  $('sx-'+drum).disabled=!s;
+}
+async function pickSample(drum,file){
+  if(!file)return;
+  try{
+    const bytes=await file.arrayBuffer();
+    await loadSample(drum,file.name,bytes);
+    try{await idbDo('readwrite',st=>st.put({name:file.name,bytes},drum))}catch(e){}
+    showSample(drum);$('status').textContent=`${NAME[drum]}: ${file.name} betöltve.`;
+  }catch(e){$('status').textContent=`Ezt a fájlt nem tudtam beolvasni (${file.name}). WAV, MP3 vagy OGG legyen.`}
+}
+async function clearSample(drum){
+  delete samples[drum];try{await idbDo('readwrite',st=>st.delete(drum))}catch(e){}
+  showSample(drum);
+}
+function previewSample(drum){ac();const L=[];hit(drum,ctx.currentTime+0.02,0.9,L);playing.push(...L)}
+$('kitlist').innerHTML=KIT.map(k=>`<div class="kit"><b>${NAME[k]}</b><span id="sn-${k}" class="sn">szintetizált</span>
+  <label class="up">Hang feltöltése<input type="file" accept="audio/*,.wav,.mp3,.ogg,.flac,.m4a" id="sf-${k}"></label>
+  <button id="sp-${k}">▶ Próba</button><button id="sx-${k}" disabled>✕ Vissza</button></div>`).join('');
+for(const k of KIT){
+  $('sf-'+k).onchange=e=>{pickSample(k,e.target.files[0]);e.target.value=''};
+  $('sp-'+k).onclick=()=>previewSample(k);
+  $('sx-'+k).onclick=()=>clearSample(k);
+}
+(async()=>{try{for(const k of KIT){const r=await idbDo('readonly',st=>st.get(k));if(r){await loadSample(k,r.name,r.bytes);showSample(k)}}}catch(e){}})();
 
 /* ---------- lejátszás ---------- */
 function stopAll(){for(const n of playing){try{n.stop?n.stop():n.disconnect()}catch(e){}}playing=[];cancelAnimationFrame(raf);draw(-1)}
